@@ -7,7 +7,8 @@
 # 対象＝過去アーカイブ（Get_LAUNCHES の data/past/<年>.json）の便＋HAZARD AREA HISTORY の iQPS 便。取ってあるキーは飛ばす（いつ止めても続きから）。
 # 同じ射場で14日以内の便は1回の問い合わせにまとめる（Open-Meteo は14日ぶんまで1回と数える）。
 # 無料の上限は1分600・1時間5,000・1日10,000回ぶん。アプリ（SKY）も同じ回線で使うので、少し残して自分で待つ。429 が来たら待って続ける。
-import json, math, os, sys, time, urllib.request, urllib.error
+import json, math, os, sys, threading, time, urllib.request, urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,6 +23,7 @@ class DayLimit(Exception):
     pass
 
 
+_lock = threading.Lock()
 _used = []   # (時刻, 回数ぶん)
 
 
@@ -31,16 +33,17 @@ def log(*a):
 
 def spend(w):
     while True:
-        now = time.time()
-        _used[:] = [q for q in _used if now - q[0] < 86400]
         wait = 0
-        for sec, cap in LIM:
-            q = [x for x in _used if now - x[0] < sec]
-            if q and sum(x[1] for x in q) + w > cap:
-                wait = max(wait, q[0][0] + sec - now + 1)
-        if not wait:
-            _used.append((now, w))
-            return
+        with _lock:
+            now = time.time()
+            _used[:] = [q for q in _used if now - q[0] < 86400]
+            for sec, cap in LIM:
+                q = [x for x in _used if now - x[0] < sec]
+                if q and sum(x[1] for x in q) + w > cap:
+                    wait = max(wait, q[0][0] + sec - now + 1)
+            if not wait:
+                _used.append((now, w))
+                return
         if wait > 120:
             log('上限の手前・待つ', round(wait / 60), '分')
         time.sleep(wait)
@@ -157,35 +160,42 @@ GV = ['cloud_cover', 'cloud_cover_low', 'cloud_cover_mid', 'cloud_cover_high', '
 GK = ['cc', 'lo', 'mid', 'hi', 'pr', 'ws', 'wd']
 
 
+def ground1(g):
+    """1まとまりぶん。戻り＝(取れた {キー: 値}, 取れなかった便)"""
+    got, left = {}, list(g)
+    for host, path in (('archive-api.open-meteo.com', '/v1/archive'), ('historical-forecast-api.open-meteo.com', '/v1/forecast')):
+        if host.startswith('hist') and left[0][3] < '2021':   # こちらは2021年ごろから
+            break
+        u = 'https://%s%s?latitude=%.4f&longitude=%.4f&start_date=%s&end_date=%s&hourly=%s&wind_speed_unit=ms&timezone=GMT' % (host, path, g[0][1], g[0][2], left[-1][3][:10], left[0][3][:10], ','.join(GV))
+        H = (get(u, 1) or {}).get('hourly') or {}
+        T = {t: i for i, t in enumerate(H.get('time') or [])}
+        rest = []
+        for q in left:
+            r = {kk: H[v][T[q[3]]] for kk, v in zip(GK, GV) if q[3] in T and H.get(v) and H[v][T[q[3]]] is not None}
+            if len(r) >= 3:
+                got[q[0]] = r
+            else:
+                rest.append(q)
+        left = rest
+        if not left:
+            break
+    return got, left
+
+
 def ground(cap=10**9):
     d = load('launch_weather.json', {'src': 'Open-Meteo archive-api（再解析 ERA5・直近は historical-forecast-api）・打上げ時刻にいちばん近い1時間・風速 m/s', 'launches': {}})
     L = d['launches']
     new = 0
     miss = []
-    for n, g in enumerate(groups(L, cap)):
-        left = list(g)
-        for host, path in (('archive-api.open-meteo.com', '/v1/archive'), ('historical-forecast-api.open-meteo.com', '/v1/forecast')):
-            if host.startswith('hist') and left[0][3] < '2021':   # こちらは2021年ごろから
-                break
-            u = 'https://%s%s?latitude=%.4f&longitude=%.4f&start_date=%s&end_date=%s&hourly=%s&wind_speed_unit=ms&timezone=GMT' % (host, path, g[0][1], g[0][2], left[-1][3][:10], left[0][3][:10], ','.join(GV))
-            H = (get(u, 1) or {}).get('hourly') or {}
-            T = {t: i for i, t in enumerate(H.get('time') or [])}
-            rest = []
-            for q in left:
-                r = {kk: H[v][T[q[3]]] for kk, v in zip(GK, GV) if q[3] in T and H.get(v) and H[v][T[q[3]]] is not None}
-                if len(r) >= 3:
-                    L[q[0]] = r
-                    new += 1
-                else:
-                    rest.append(q)
-            left = rest
-            if not left:
-                break
-        miss += [q[0] for q in left]
-        if n % 100 == 99:
-            save('launch_weather.json', d)
-            log('地上', new, g[0][3])
-        time.sleep(0.2)
+    G = groups(L, cap)
+    with ThreadPoolExecutor(4) as ex:   # 1回に6秒前後かかるので4つ同時（上限は spend が守る）
+        for n, (got, left) in enumerate(ex.map(ground1, G)):
+            L.update(got)
+            new += len(got)
+            miss += [q[0] for q in left]
+            if n % 50 == 49:
+                save('launch_weather.json', d)
+                log('地上', new, '問い合わせ', n + 1, '/', len(G), G[n][0][3])
     save('launch_weather.json', d)
     log('地上 完了 新規', new, '取れず', len(miss), miss[:20], '合計', len(L))
 

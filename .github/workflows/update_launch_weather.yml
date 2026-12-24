@@ -1,0 +1,43 @@
+name: Update Launch Weather
+
+# 打上げ時刻の地上の天気を Open-Meteo から取る。続きから進み、全部取れた後は新しい便の分だけ取る
+on:
+  schedule:
+    - cron: '23 13 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-launch-weather
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Fetch weather
+        timeout-minutes: 320
+        env:
+          WX_DATA: data/weather
+        run: python fetch_launch_weather.py ground
+
+      - name: Commit and push
+        if: always()   # 途中で止まっても、取れた分は上げる
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          rm -f data/weather/*.tmp
+          git add data/weather
+          git diff --staged --quiet && exit 0
+          git commit -m "Update launch weather $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          for i in 1 2 3 4 5; do git pull --rebase && git push && exit 0; sleep 15; done
+          exit 1
